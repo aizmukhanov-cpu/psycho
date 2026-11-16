@@ -197,7 +197,7 @@ async def invite_links(bot: Bot, user_id: int) -> list[str]:
             chat_id,
             name=f"user {user_id}"[:32],
             member_limit=1,
-            expire_date=datetime.now(timezone.utc) + timedelta(days=1),
+            expire_date=datetime.now(timezone.utc) + timedelta(days=3),
         )
         links.append(link.invite_link)
     return links
@@ -331,24 +331,62 @@ async def on_decision(cb: CallbackQuery, bot: Bot) -> None:
         text = f"Оплата подтверждена, участие продлено до {fmt_date(expires)}. Спасибо!"
     else:
         text = (f"Оплата подтверждена! Доступ открыт до {fmt_date(expires)}.\n\n"
-                "Ссылки для вступления (каждая действует 24 часа и только для одного человека):\n" + "\n".join(links))
-    await safe_send(bot, req["user_id"], text)
+                "Ссылки для вступления (каждая действует 3 дня и только для одного человека):\n" + "\n".join(links))
+    delivered = await safe_send(bot, req["user_id"], text)
+    if not delivered and links:
+        await safe_send(
+            bot, cb.from_user.id,
+            f"⚠️ Не удалось написать клиенту {req['name']} (id {req['user_id']}). Перешлите ему ссылки (3 дня):\n" + "\n".join(links),
+        )
 
 
 # ───────────── Админ: команды ─────────────
 
 
 @router.message(Command("members"), F.from_user.id.in_(ADMIN_IDS))
-async def cmd_members(m: Message) -> None:
+async def cmd_members(m: Message, bot: Bot) -> None:
     items = sorted(members.values(), key=lambda x: x["expires_at"])
     if not items:
         await m.answer("Участников пока нет.")
         return
-    lines = [
-        f"{'🟢' if is_active(x) else '⚪️'} {x['name']}{' @' + x['username'] if x.get('username') else ''} — до {fmt_date(x['expires_at'])}"
-        for x in items
-    ]
-    await m.answer("\n".join(lines)[:4000])
+
+    async def in_chats(uid: int) -> bool:
+        for chat_id in CHAT_IDS:
+            try:
+                st = (await bot.get_chat_member(chat_id, uid)).status
+            except Exception:
+                return False
+            if st in ("left", "kicked"):
+                return False
+        return True
+
+    lines = []
+    for x in items:
+        mark = "⚪️"
+        if is_active(x):
+            mark = "🟢" if await in_chats(x["user_id"]) else "🟡 не в чате"
+        handle = f" @{x['username']}" if x.get("username") else ""
+        lines.append(f"{mark} {x['name']}{handle} (id {x['user_id']}) — до {fmt_date(x['expires_at'])}")
+    await m.answer("\n".join(lines)[:4000] + "\n\n🟡 — оплатил, но ещё не вошёл: /link <id> пришлёт новую ссылку")
+
+
+@router.message(Command("link"), F.from_user.id.in_(ADMIN_IDS))
+async def cmd_link(m: Message, command: CommandObject, bot: Bot) -> None:
+    """/link <id> — выдать оплатившему участнику новые ссылки для вступления."""
+    try:
+        uid = int((command.args or "").strip())
+    except ValueError:
+        await m.answer("Формат: /link <id пользователя> (id виден в /members)")
+        return
+    if not is_active(members.get(str(uid))):
+        await m.answer("У этого пользователя нет активного доступа. Сначала оплата или /grant.")
+        return
+    links = await invite_links(bot, uid)
+    text = "Ссылки для вступления (3 дня, одна ссылка на одного человека):\n" + "\n".join(links)
+    if await safe_send(bot, uid, text):
+        await m.answer("Отправил ссылки клиенту.")
+    else:
+        await m.answer("Клиенту написать не удалось (не нажимал Start?). Перешлите ссылки сами:\n" + "\n".join(links))
 
 
 @router.message(Command("grant"), F.from_user.id.in_(ADMIN_IDS))
@@ -370,7 +408,7 @@ async def cmd_grant(m: Message, command: CommandObject, bot: Bot) -> None:
     store.save()
     text = f"Доступ для {uid} до {fmt_date(members[str(uid)]['expires_at'])}."
     if not was_active:
-        text += "\nСсылки (24 ч, одноразовые):\n" + "\n".join(await invite_links(bot, uid))
+        text += "\nСсылки (3 дня, одноразовые):\n" + "\n".join(await invite_links(bot, uid))
     await m.answer(text)
 
 
