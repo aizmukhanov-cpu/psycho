@@ -358,23 +358,33 @@ async def on_decision(cb: CallbackQuery, bot: Bot) -> None:
 
 @router.message(Command("members"), F.from_user.id.in_(ADMIN_IDS))
 async def cmd_members(m: Message, bot: Bot) -> None:
-    items = sorted(members.values(), key=lambda x: x["expires_at"])
+    items = sorted(members.values(), key=lambda x: (not is_active(x), x["expires_at"]))
     if not items:
         await m.answer("Участников пока нет.")
         return
 
-    lines = []
-    for x in items:
+    lines = [f"Участников: {len(items)}, с абонементом на встречи: {sum(map(is_active, items))}\n"]
+    for n, x in enumerate(items, 1):
         mark = "🟢" if is_active(x) else "⚪️"
         if not await in_chats(bot, x["user_id"]):
             mark += " 🟡 не в чате"
         handle = f" @{x['username']}" if x.get("username") else ""
-        term = (f"абонемент до {fmt_date(x['expires_at'])}" if x.get("plan") != "manual" or is_active(x)
-                else "добавлен вручную, без абонемента")
-        lines.append(f"{mark} {x['name']}{handle} (id {x['user_id']}) — {term}")
-    legend = ("\n\n🟢 абонемент на встречи активен · ⚪️ закончился (в чате остаётся)"
-              "\n🟡 не в чате: /link <id> пришлёт новую ссылку")
-    await m.answer("\n".join(lines)[:3800] + legend)
+        if is_active(x):
+            term = f"абонемент до {fmt_date(x['expires_at'])}"
+        elif x.get("plan") == "manual":
+            term = "добавлен вручную, без абонемента"
+        else:
+            term = f"абонемент закончился {fmt_date(x['expires_at'])}"
+        lines.append(f"{n}. {mark} {x['name']}{handle} (id {x['user_id']}) — {term}")
+    lines.append("\n🟢 абонемент на встречи активен · ⚪️ без абонемента (в чате остаётся)"
+                 "\n🟡 не в чате: /link <id> пришлёт новую ссылку")
+    chunk = ""
+    for line in lines:  # Telegram ограничивает сообщение 4096 символами
+        if len(chunk) + len(line) > 3900:
+            await m.answer(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    await m.answer(chunk)
 
 
 @router.message(Command("link"), F.from_user.id.in_(ADMIN_IDS))
@@ -423,9 +433,9 @@ async def cmd_grant(m: Message, command: CommandObject, bot: Bot) -> None:
 # Если владелец сам добавил человека в чат (или тот вошёл любым другим путём),
 # бот записывает его в участники — без абонемента на встречи.
 
-async def register_joined(bot: Bot, user: User) -> None:
-    if user.is_bot or str(user.id) in members:
-        return
+async def register_joined(bot: Bot, user: User, notify: bool = True) -> bool:
+    if user.is_bot or str(user.id) in members or user.id in ADMIN_IDS or user.id in RECEIPT_IDS:
+        return False
     now = time.time()
     members[str(user.id)] = {
         "user_id": user.id, "username": user.username, "name": full_name(user),
@@ -434,11 +444,12 @@ async def register_joined(bot: Bot, user: User) -> None:
     }
     store.save()
     log.info("Добавлен вручную: %s (%s)", full_name(user), user.id)
-    for admin in RECEIPT_IDS:
+    for admin in RECEIPT_IDS if notify else []:
         await safe_send(bot, admin, f"👤 В чат добавлен {full_name(user)}"
                         f"{' @' + user.username if user.username else ''} (id {user.id}). "
                         f"Записан в участники без абонемента.\n"
                         f"Дать абонемент на встречи: /grant {user.id} 45")
+    return True
 
 
 @router.chat_member(ChatMemberUpdatedFilter(JOIN_TRANSITION), F.chat.id.in_(CHAT_IDS))
@@ -450,6 +461,41 @@ async def on_join(ev: ChatMemberUpdated, bot: Bot) -> None:
 async def on_join_message(m: Message, bot: Bot) -> None:
     for user in m.new_chat_members:
         await register_joined(bot, user)
+
+
+@router.message(Command("add"), F.from_user.id.in_(ADMIN_IDS + RECEIPT_IDS))
+async def cmd_add(m: Message, command: CommandObject, bot: Bot) -> None:
+    """/add <id> в личке боту или /add ответом на сообщение человека в чате."""
+    if m.reply_to_message and m.reply_to_message.from_user:
+        user = m.reply_to_message.from_user
+    else:
+        try:
+            uid = int((command.args or "").strip())
+            user = (await bot.get_chat_member(CHAT_IDS[0], uid)).user
+        except Exception:
+            await m.answer("Формат: /add <id> или ответьте /add на сообщение человека в чате.")
+            return
+    if str(user.id) in members:
+        text = f"{full_name(user)} уже в списке участников."
+    elif await register_joined(bot, user, notify=False):
+        text = f"Добавил {full_name(user)} (id {user.id}) в участники. Абонемент на встречи: /grant {user.id} 45"
+    else:
+        text = "Этого пользователя не записываю (бот или администратор)."
+    if m.chat.type == "private":
+        await m.answer(text)
+    else:  # в чате не шумим: отвечаем владельцу в личку и убираем команду
+        await safe_send(bot, m.from_user.id, text)
+        try:
+            await m.delete()
+        except Exception:
+            pass
+
+
+# Telegram не даёт боту список всех участников чата, поэтому записываем
+# тех, кто уже был в чате до бота, когда они что-нибудь напишут.
+@router.message(F.chat.id.in_(CHAT_IDS), F.from_user)
+async def on_group_message(m: Message, bot: Bot) -> None:
+    await register_joined(bot, m.from_user, notify=False)
 
 
 # ───────────── Истечение срока и напоминания ─────────────

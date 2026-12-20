@@ -29,8 +29,10 @@ export default async function PaymentsPage() {
     key === "quarter" ? content.plans[1].name : key === "month" ? content.plans[0].name : key === "manual" ? "Добавлен вручную" : key;
 
   const requests = [...(data?.requests ?? [])].sort((a, b) => b.createdAt - a.createdAt);
-  const members = [...(data?.members ?? [])].sort((a, b) => a.expiresAt - b.expiresAt);
   const now = nowSec();
+  const members = [...(data?.members ?? [])].sort(
+    (a, b) => Number(b.expiresAt > now) - Number(a.expiresAt > now) || a.expiresAt - b.expiresAt,
+  );
   const active = members.filter((m) => m.expiresAt > now);
   const approved = requests.filter((r) => r.status === "approved");
   const total = approved.reduce((sum, r) => sum + r.amount, 0);
@@ -54,7 +56,7 @@ export default async function PaymentsPage() {
 
       <dl className="mt-6 grid gap-3 sm:grid-cols-3">
         {[
-          ["Активных участников", String(active.length)],
+          ["Участников / с абонементом", `${members.length} / ${active.length}`],
           ["Подтверждённых оплат", String(approved.length)],
           ["Сумма подтверждённых", money(total)],
         ].map(([k, v]) => (
@@ -68,14 +70,17 @@ export default async function PaymentsPage() {
       <h2 className="mt-10 font-serif text-xl font-bold">Участники</h2>
       <ul className="mt-3 divide-y divide-line overflow-hidden rounded-2xl border border-line bg-card">
         {members.length === 0 && <li className="p-5 text-muted">Пока никого.</li>}
-        {members.map((m) => (
+        {members.map((m, i) => (
           <li key={m.userId} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 p-4">
-            <div className="min-w-0">
-              <p className="truncate font-semibold">{m.name || `id ${m.userId}`}</p>
-              <p className="text-sm text-muted">{m.username ? `@${m.username} · ` : ""}{planName(m.plan)}</p>
+            <div className="flex min-w-0 items-baseline gap-3">
+              <span className="w-6 shrink-0 text-right text-sm tabular-nums text-muted">{i + 1}.</span>
+              <div className="min-w-0">
+                <p className="truncate font-semibold">{m.name || `id ${m.userId}`}</p>
+                <p className="text-sm text-muted">{m.username ? `@${m.username} · ` : ""}{planName(m.plan)}</p>
+              </div>
             </div>
             <p className={`text-sm font-semibold ${m.expiresAt > now ? "text-[#2f6b4a]" : "text-muted"}`}>
-              {m.plan === "manual" && m.expiresAt <= now ? "без абонемента" : `до ${day(m.expiresAt)}`}
+              {m.expiresAt > now ? `до ${day(m.expiresAt)}` : m.plan === "manual" ? "без абонемента" : `закончился ${day(m.expiresAt)}`}
             </p>
           </li>
         ))}
