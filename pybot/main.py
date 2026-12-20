@@ -203,6 +203,17 @@ async def invite_links(bot: Bot, user_id: int) -> list[str]:
     return links
 
 
+async def in_chats(bot: Bot, uid: int) -> bool:
+    for chat_id in CHAT_IDS:
+        try:
+            st = (await bot.get_chat_member(chat_id, uid)).status
+        except Exception:
+            return False
+        if st in ("left", "kicked"):
+            return False
+    return True
+
+
 router = Router()
 private = F.chat.type == "private"
 
@@ -212,7 +223,7 @@ private = F.chat.type == "private"
 @router.message(Command("start"), private)
 async def cmd_start(m: Message) -> None:
     mem = members.get(str(m.from_user.id))
-    status = f"\n\nВаша подписка активна до {fmt_date(mem['expires_at'])}. Можно продлить заранее." if is_active(mem) else ""
+    status = f"\n\nВаш абонемент на офлайн-встречи активен до {fmt_date(mem['expires_at'])}. Можно продлить заранее." if is_active(mem) else ""
     await m.answer(
         f"Здравствуйте! Это бот книжного сообщества по психологии. Выберите тариф, чтобы вступить или продлить участие.{status}",
         reply_markup=await plan_keyboard(),
@@ -312,7 +323,7 @@ async def on_decision(cb: CallbackQuery, bot: Bot) -> None:
     expires = base + PLAN_DAYS[key] * DAY
 
     links: list[str] = []
-    if not was_active:
+    if not await in_chats(bot, req["user_id"]):
         try:
             links = await invite_links(bot, req["user_id"])
         except Exception as e:
@@ -328,10 +339,12 @@ async def on_decision(cb: CallbackQuery, bot: Bot) -> None:
     store.save()
     await mark(f"✅ Подтверждено до {fmt_date(expires)} ({full_name(cb.from_user)})")
     if was_active:
-        text = f"Оплата подтверждена, участие продлено до {fmt_date(expires)}. Спасибо!"
+        text = f"Оплата подтверждена, абонемент на офлайн-встречи продлён до {fmt_date(expires)}. Спасибо!"
     else:
-        text = (f"Оплата подтверждена! Доступ открыт до {fmt_date(expires)}.\n\n"
-                "Ссылки для вступления (каждая действует 3 дня и только для одного человека):\n" + "\n".join(links))
+        text = f"Оплата подтверждена! Абонемент на офлайн-встречи действует до {fmt_date(expires)}."
+    if links:
+        text += ("\n\nСсылки для вступления в чат сообщества "
+                 "(каждая действует 3 дня и только для одного человека):\n" + "\n".join(links))
     delivered = await safe_send(bot, req["user_id"], text)
     if not delivered and links:
         await safe_send(
@@ -350,24 +363,16 @@ async def cmd_members(m: Message, bot: Bot) -> None:
         await m.answer("Участников пока нет.")
         return
 
-    async def in_chats(uid: int) -> bool:
-        for chat_id in CHAT_IDS:
-            try:
-                st = (await bot.get_chat_member(chat_id, uid)).status
-            except Exception:
-                return False
-            if st in ("left", "kicked"):
-                return False
-        return True
-
     lines = []
     for x in items:
-        mark = "⚪️"
-        if is_active(x):
-            mark = "🟢" if await in_chats(x["user_id"]) else "🟡 не в чате"
+        mark = "🟢" if is_active(x) else "⚪️"
+        if not await in_chats(bot, x["user_id"]):
+            mark += " 🟡 не в чате"
         handle = f" @{x['username']}" if x.get("username") else ""
-        lines.append(f"{mark} {x['name']}{handle} (id {x['user_id']}) — до {fmt_date(x['expires_at'])}")
-    await m.answer("\n".join(lines)[:4000] + "\n\n🟡 — оплатил, но ещё не вошёл: /link <id> пришлёт новую ссылку")
+        lines.append(f"{mark} {x['name']}{handle} (id {x['user_id']}) — абонемент до {fmt_date(x['expires_at'])}")
+    legend = ("\n\n🟢 абонемент на встречи активен · ⚪️ закончился (в чате остаётся)"
+              "\n🟡 не в чате: /link <id> пришлёт новую ссылку")
+    await m.answer("\n".join(lines)[:3800] + legend)
 
 
 @router.message(Command("link"), F.from_user.id.in_(ADMIN_IDS))
@@ -378,8 +383,8 @@ async def cmd_link(m: Message, command: CommandObject, bot: Bot) -> None:
     except ValueError:
         await m.answer("Формат: /link <id пользователя> (id виден в /members)")
         return
-    if not is_active(members.get(str(uid))):
-        await m.answer("У этого пользователя нет активного доступа. Сначала оплата или /grant.")
+    if str(uid) not in members:
+        await m.answer("Этого пользователя нет в списке участников. Сначала оплата или /grant.")
         return
     links = await invite_links(bot, uid)
     text = "Ссылки для вступления (3 дня, одна ссылка на одного человека):\n" + "\n".join(links)
@@ -406,8 +411,8 @@ async def cmd_grant(m: Message, command: CommandObject, bot: Bot) -> None:
         "plan": (prev or {}).get("plan", "month"), "expires_at": base + days * DAY, "reminders": [],
     }
     store.save()
-    text = f"Доступ для {uid} до {fmt_date(members[str(uid)]['expires_at'])}."
-    if not was_active:
+    text = f"Абонемент для {uid} до {fmt_date(members[str(uid)]['expires_at'])}."
+    if not await in_chats(bot, uid):
         text += "\nСсылки (3 дня, одноразовые):\n" + "\n".join(await invite_links(bot, uid))
     await m.answer(text)
 
@@ -419,20 +424,17 @@ async def sweep(bot: Bot) -> None:
     now = time.time()
     for key, mem in list(members.items()):
         try:
+            # Из чата никого не удаляем: платные только офлайн-встречи.
             if mem["expires_at"] <= now:
-                if mem["user_id"] in ADMIN_IDS or mem["user_id"] in RECEIPT_IDS:
-                    continue
-                for chat_id in CHAT_IDS:
-                    try:
-                        await bot.ban_chat_member(chat_id, mem["user_id"])
-                        await bot.unban_chat_member(chat_id, mem["user_id"], only_if_banned=True)  # убрать, но не банить
-                    except Exception as e:
-                        log.error("Не удалось удалить %s из %s: %s", mem["user_id"], chat_id, e)
-                await safe_send(bot, mem["user_id"], "Срок вашего участия закончился. "
-                                "Чтобы вернуться в сообщество, оформите продление: /start")
-                del members[key]
-                store.save()
-                log.info("Удалён по окончании срока: %s (%s)", mem["name"], mem["user_id"])
+                if not mem.get("expired_notified"):
+                    await safe_send(
+                        bot, mem["user_id"],
+                        f"Ваш абонемент на офлайн-встречи закончился ({fmt_date(mem['expires_at'])}). "
+                        "Вы остаётесь в чате сообщества. Чтобы снова приходить на встречи, продлите абонемент:",
+                        reply_markup=await plan_keyboard(),
+                    )
+                    mem["expired_notified"] = True
+                    store.save()
                 continue
 
             left = mem["expires_at"] - now
@@ -443,8 +445,8 @@ async def sweep(bot: Bot) -> None:
             when = "завтра" if stage == 1 else f"через {stage} дня"
             await safe_send(
                 bot, mem["user_id"],
-                f"⏰ Ваше участие в сообществе заканчивается {when} ({fmt_date(mem['expires_at'])}). "
-                "Чтобы остаться в чатах, продлите подписку:",
+                f"⏰ Ваш абонемент на офлайн-встречи заканчивается {when} ({fmt_date(mem['expires_at'])}). "
+                "Чтобы продолжать ходить на встречи, продлите его:",
                 reply_markup=await plan_keyboard(),
             )
             mem["reminders"] = sorted(set(sent) | {d for d in REMINDER_DAYS if d >= stage})
