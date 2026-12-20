@@ -9,8 +9,8 @@ from pathlib import Path
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.filters import JOIN_TRANSITION, ChatMemberUpdatedFilter, Command, CommandObject
+from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardMarkup, Message, User
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from dotenv import load_dotenv
 
@@ -369,7 +369,9 @@ async def cmd_members(m: Message, bot: Bot) -> None:
         if not await in_chats(bot, x["user_id"]):
             mark += " 🟡 не в чате"
         handle = f" @{x['username']}" if x.get("username") else ""
-        lines.append(f"{mark} {x['name']}{handle} (id {x['user_id']}) — абонемент до {fmt_date(x['expires_at'])}")
+        term = (f"абонемент до {fmt_date(x['expires_at'])}" if x.get("plan") != "manual" or is_active(x)
+                else "добавлен вручную, без абонемента")
+        lines.append(f"{mark} {x['name']}{handle} (id {x['user_id']}) — {term}")
     legend = ("\n\n🟢 абонемент на встречи активен · ⚪️ закончился (в чате остаётся)"
               "\n🟡 не в чате: /link <id> пришлёт новую ссылку")
     await m.answer("\n".join(lines)[:3800] + legend)
@@ -415,6 +417,39 @@ async def cmd_grant(m: Message, command: CommandObject, bot: Bot) -> None:
     if not await in_chats(bot, uid):
         text += "\nСсылки (3 дня, одноразовые):\n" + "\n".join(await invite_links(bot, uid))
     await m.answer(text)
+
+
+# ───────────── Ручное добавление владельцем ─────────────
+# Если владелец сам добавил человека в чат (или тот вошёл любым другим путём),
+# бот записывает его в участники — без абонемента на встречи.
+
+async def register_joined(bot: Bot, user: User) -> None:
+    if user.is_bot or str(user.id) in members:
+        return
+    now = time.time()
+    members[str(user.id)] = {
+        "user_id": user.id, "username": user.username, "name": full_name(user),
+        "plan": "manual", "expires_at": now, "joined_at": now,
+        "reminders": list(REMINDER_DAYS), "expired_notified": True,
+    }
+    store.save()
+    log.info("Добавлен вручную: %s (%s)", full_name(user), user.id)
+    for admin in RECEIPT_IDS:
+        await safe_send(bot, admin, f"👤 В чат добавлен {full_name(user)}"
+                        f"{' @' + user.username if user.username else ''} (id {user.id}). "
+                        f"Записан в участники без абонемента.\n"
+                        f"Дать абонемент на встречи: /grant {user.id} 45")
+
+
+@router.chat_member(ChatMemberUpdatedFilter(JOIN_TRANSITION), F.chat.id.in_(CHAT_IDS))
+async def on_join(ev: ChatMemberUpdated, bot: Bot) -> None:
+    await register_joined(bot, ev.new_chat_member.user)
+
+
+@router.message(F.new_chat_members, F.chat.id.in_(CHAT_IDS))
+async def on_join_message(m: Message, bot: Bot) -> None:
+    for user in m.new_chat_members:
+        await register_joined(bot, user)
 
 
 # ───────────── Истечение срока и напоминания ─────────────
@@ -473,7 +508,8 @@ async def main() -> None:
     log.info("Бот @%s запущен", me.username)
     task = asyncio.create_task(sweep_loop(bot))
     try:
-        await dp.start_polling(bot)
+        # chat_member нужно запрашивать явно, иначе Telegram не присылает входы в чат
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         task.cancel()
 

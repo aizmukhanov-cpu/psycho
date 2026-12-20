@@ -25,7 +25,8 @@ const statusLabel: Record<PayRequest["status"], { text: string; cls: string }> =
 export default async function PaymentsPage() {
   if (!(await isAuthed())) return <LoginForm />;
   const [data, content] = await Promise.all([getPayments(), getContent()]);
-  const planName = (key: string) => (key === "quarter" ? content.plans[1].name : key === "month" ? content.plans[0].name : key);
+  const planName = (key: string) =>
+    key === "quarter" ? content.plans[1].name : key === "month" ? content.plans[0].name : key === "manual" ? "Добавлен вручную" : key;
 
   const requests = [...(data?.requests ?? [])].sort((a, b) => b.createdAt - a.createdAt);
   const members = [...(data?.members ?? [])].sort((a, b) => a.expiresAt - b.expiresAt);
@@ -74,7 +75,7 @@ export default async function PaymentsPage() {
               <p className="text-sm text-muted">{m.username ? `@${m.username} · ` : ""}{planName(m.plan)}</p>
             </div>
             <p className={`text-sm font-semibold ${m.expiresAt > now ? "text-[#2f6b4a]" : "text-muted"}`}>
-              до {day(m.expiresAt)}
+              {m.plan === "manual" && m.expiresAt <= now ? "без абонемента" : `до ${day(m.expiresAt)}`}
             </p>
           </li>
         ))}
